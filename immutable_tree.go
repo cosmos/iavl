@@ -251,15 +251,20 @@ func (t *ImmutableTree) Iterator(start, end []byte, ascending bool) (corestore.I
 		}
 
 		if isFastCacheEnabled {
-			fastItr := NewFastIterator(start, end, ascending, t.ndb)
-			// Checked after the iterator took its DB snapshot, because the next version may have started saving since.
-			if t.ndb.fastIndexAtVersion(t.version) {
-				return fastItr, nil
-			}
-			if err := fastItr.Close(); err != nil {
-				return nil, err
-			}
+			return t.fastOrTreeIterator(NewFastIterator(start, end, ascending, t.ndb), start, end, ascending)
 		}
+	}
+	return NewIterator(start, end, ascending, t), nil
+}
+
+// fastOrTreeIterator returns fastItr when the fast index serves this version, and closes it and reads the tree otherwise.
+// fastItr must already be open: its DB snapshot has to predate the check, or the next version could start saving in between.
+func (t *ImmutableTree) fastOrTreeIterator(fastItr corestore.Iterator, start, end []byte, ascending bool) (corestore.Iterator, error) {
+	if t.ndb.fastIndexAtVersion(t.version) {
+		return fastItr, nil
+	}
+	if err := fastItr.Close(); err != nil {
+		return nil, err
 	}
 	return NewIterator(start, end, ascending, t), nil
 }
