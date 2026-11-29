@@ -2,6 +2,7 @@ package iavl
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"runtime"
@@ -257,6 +258,153 @@ func TestReadPreviousVersionDuringSaveVersion(t *testing.T) {
 	}
 }
 
+func TestReadLatestVersionAfterFailedSaveVersion(t *testing.T) {
+	const (
+		updatedKey = "key000"
+		removedKey = "key001"
+		addedKey   = "new"
+	)
+	savedState := make(map[string]string, 100)
+	for i := range 100 {
+		savedState[fmt.Sprintf("key%03d", i)] = "1"
+	}
+
+	db := &iteratorHookDB{DB: dbm.NewMemDB()}
+	// A threshold of one byte flushes every fast node change before the sync write that ends SaveVersion.
+	tree := NewMutableTree(db, 0, false, NewNopLogger(), FlushThresholdOption(1), SyncOption(true))
+	for key, value := range savedState {
+		_, err := tree.Set([]byte(key), []byte(value))
+		require.NoError(t, err)
+	}
+	_, _, err := tree.SaveVersion()
+	require.NoError(t, err)
+	latest, err := tree.GetImmutable(1)
+	require.NoError(t, err)
+
+	// Only iterators take a range, and their type shows whether the fast index or the tree served the read.
+	rangeReaders := []struct {
+		name     string
+		open     func(start, end []byte, ascending bool) (dbm.Iterator, error)
+		fastType dbm.Iterator
+	}{
+		{"MutableTree.Iterator", tree.Iterator, &UnsavedFastIterator{}},
+		{"ImmutableTree.Iterator", latest.Iterator, &FastIterator{}},
+	}
+	requireRange := func(phase string, fastIndexDirty bool) {
+		for _, tc := range rangeReaders {
+			t.Run(tc.name+" keeps the range and the order "+phase, func(t *testing.T) {
+				itr, err := tc.open([]byte("key010"), []byte("key013"), false)
+				require.NoError(t, err)
+				if fastIndexDirty {
+					require.IsType(t, &Iterator{}, itr, "the fast index is dirty, so the tree must be read")
+				} else {
+					require.IsType(t, tc.fastType, itr)
+				}
+				var keys []string
+				for ; itr.Valid(); itr.Next() {
+					keys = append(keys, string(itr.Key()))
+				}
+				require.NoError(t, itr.Close())
+				require.Equal(t, []string{"key012", "key011", "key010"}, keys)
+			})
+		}
+	}
+	requireRange("after a save", false)
+
+	change := func() {
+		for _, key := range []string{updatedKey, addedKey} {
+			_, err := tree.Set([]byte(key), []byte("2"))
+			require.NoError(t, err)
+		}
+		_, removed, err := tree.Remove([]byte(removedKey))
+		require.NoError(t, err)
+		require.True(t, removed)
+	}
+
+	nextState := maps.Clone(savedState)
+	nextState[updatedKey], nextState[addedKey] = "2", "2"
+	delete(nextState, removedKey)
+
+	change()
+	db.failSyncWrites.Store(true)
+	_, _, err = tree.SaveVersion()
+	require.ErrorIs(t, err, errSyncWrite)
+	for key, wantInDB := range map[string]bool{addedKey: true, removedKey: false} {
+		value, err := db.Get(fastKeyFormat.KeyBytes([]byte(key)))
+		require.NoError(t, err)
+		require.Equal(t, wantInDB, value != nil, "the fast node change of %q did not reach the DB before the save failed", key)
+	}
+
+	testCases := []struct {
+		name             string
+		readsWorkingTree bool
+		read             func() (map[string]string, error)
+	}{
+		{"MutableTree.Iterate", true, func() (map[string]string, error) {
+			got := map[string]string{}
+			_, err := tree.Iterate(func(key, value []byte) bool {
+				got[string(key)] = string(value)
+				return false
+			})
+			return got, err
+		}},
+		{"MutableTree.Iterator", true, func() (map[string]string, error) {
+			return iteratorContent(tree.Iterator(nil, nil, true))
+		}},
+		{"MutableTree.Get", true, func() (map[string]string, error) {
+			got := map[string]string{}
+			for key := range savedState {
+				value, err := tree.Get([]byte(key))
+				if err != nil {
+					return nil, err
+				}
+				if value != nil {
+					got[key] = string(value)
+				}
+			}
+			value, err := tree.Get([]byte(addedKey))
+			if value != nil {
+				got[addedKey] = string(value)
+			}
+			return got, err
+		}},
+		{"ImmutableTree.Iterator", false, func() (map[string]string, error) {
+			return iterateAll(latest)
+		}},
+	}
+	requireReads := func(phase string, workingTreeState map[string]string) {
+		for _, tc := range testCases {
+			t.Run(tc.name+" "+phase, func(t *testing.T) {
+				want := savedState
+				if tc.readsWorkingTree {
+					want = workingTreeState
+				}
+				got, err := tc.read()
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			})
+		}
+	}
+	// The working tree still holds the changes that failed to save.
+	requireReads("before Rollback", nextState)
+	tree.Rollback()
+	requireReads("after Rollback", savedState)
+
+	requireRange("after Rollback", true)
+
+	db.failSyncWrites.Store(false)
+	change()
+	_, _, err = tree.SaveVersion()
+	require.NoError(t, err)
+
+	itr, err := tree.Iterator(nil, nil, true)
+	require.NoError(t, err)
+	require.IsType(t, &UnsavedFastIterator{}, itr, "the saved version must be back on the fast path")
+	got, err := iteratorContent(itr, nil)
+	require.NoError(t, err)
+	require.Equal(t, nextState, got)
+}
+
 // treeReads holds what a reader saw. Both maps equal the version's state when the reads are consistent.
 type treeReads struct {
 	iterated map[string]string
@@ -283,7 +431,11 @@ func requireMissAnsweredByFastIndex(t *testing.T, tree *ImmutableTree, want bool
 }
 
 func iterateAll(tree *ImmutableTree) (map[string]string, error) {
-	itr, err := tree.Iterator(nil, nil, true)
+	return iteratorContent(tree.Iterator(nil, nil, true))
+}
+
+// iteratorContent takes the two results of an Iterator call, and closes the iterator.
+func iteratorContent(itr dbm.Iterator, err error) (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -318,6 +470,26 @@ type iteratorHookDB struct {
 	dbm.DB
 	// beforeFastIterator and afterFastIterator run once, around the opening of the next fast node iterator.
 	beforeFastIterator, afterFastIterator atomic.Pointer[func()]
+	// failSyncWrites fails the write that ends SaveVersion under SyncOption; the flushes before it still reach the DB.
+	failSyncWrites atomic.Bool
+}
+
+var errSyncWrite = errors.New("sync write failed")
+
+func (db *iteratorHookDB) NewBatchWithSize(size int) dbm.Batch {
+	return &syncWriteFailBatch{Batch: db.DB.NewBatchWithSize(size), fail: &db.failSyncWrites}
+}
+
+type syncWriteFailBatch struct {
+	dbm.Batch
+	fail *atomic.Bool
+}
+
+func (b *syncWriteFailBatch) WriteSync() error {
+	if b.fail.Load() {
+		return errSyncWrite
+	}
+	return b.Batch.WriteSync()
 }
 
 func (db *iteratorHookDB) Iterator(start, end []byte) (dbm.Iterator, error) {
