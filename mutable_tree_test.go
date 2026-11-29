@@ -1325,6 +1325,128 @@ func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
 	}
 }
 
+func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
+	const keys = 50
+	key := func(i int) []byte { return []byte(fmt.Sprintf("k%02d", i)) }
+
+	testCases := []struct {
+		name           string
+		rootedVersions int64
+		overwrite      bool
+		failRootRead   bool
+	}{
+		{"LoadVersion of the newest rooted version", 1, false, false},
+		{"LoadVersion of the oldest of three rooted versions", 3, false, false},
+		{"LoadVersionForOverwriting to the newest rooted version", 1, true, false},
+		{"LoadVersionForOverwriting to the oldest of three rooted versions", 3, true, false},
+		{"LoadVersion when the root of the crashed version cannot be read", 1, false, true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &getFailDB{DB: dbm.NewMemDB()}
+			crashedVersion := tc.rootedVersions + 1
+
+			// The low flush threshold writes part of the last version before its root, as a SaveVersion that crashed does.
+			crashed := NewMutableTree(db, 0, true, NewNopLogger(), FlushThresholdOption(200))
+			setAll := func(version int64) {
+				for i := 0; i < keys; i++ {
+					_, err := crashed.Set(key(i), []byte(strconv.FormatInt(version, 10)))
+					require.NoError(t, err)
+				}
+			}
+			for version := int64(1); version <= tc.rootedVersions; version++ {
+				setAll(version)
+				_, _, err := crashed.SaveVersion()
+				require.NoError(t, err)
+			}
+			setAll(crashedVersion)
+			require.NoError(t, crashed.saveNewNodes(crashedVersion))
+
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			latestVersion, err := tree.ndb.getLatestVersion()
+			require.NoError(t, err)
+			require.Equal(t, crashedVersion, latestVersion, "no node of the crashed version reached the DB")
+			_, err = tree.ndb.GetRoot(crashedVersion)
+			require.ErrorIs(t, err, ErrVersionDoesNotExist, "the root of the crashed version reached the DB")
+
+			if tc.failRootRead {
+				db.failKey = nodeKeyFormat.Key(GetRootKey(crashedVersion))
+			}
+			indexedVersion := tc.rootedVersions
+			if tc.overwrite {
+				err = tree.LoadVersionForOverwriting(1)
+				indexedVersion = 1
+			} else {
+				_, err = tree.LoadVersion(1)
+			}
+			if tc.failRootRead {
+				require.ErrorIs(t, err, errFailedGet)
+				return
+			}
+			require.NoError(t, err)
+
+			fastItr := NewFastIterator(nil, nil, true, tree.ndb)
+			indexed := 0
+			for ; fastItr.Valid(); fastItr.Next() {
+				require.Equal(t, strconv.FormatInt(indexedVersion, 10), string(fastItr.Value()), "fast node %q", fastItr.Key())
+				indexed++
+			}
+			require.NoError(t, fastItr.Error())
+			require.NoError(t, fastItr.Close())
+			require.Equal(t, keys, indexed)
+			fastNode, err := tree.ndb.GetFastNode(key(0))
+			require.NoError(t, err)
+			require.Equal(t, indexedVersion, fastNode.GetVersionLastUpdatedAt(), "Get skips a fast node stamped above the version it reads")
+
+			isUpgradeable, err := tree.IsUpgradeable()
+			require.NoError(t, err)
+			require.False(t, isUpgradeable, "the next load would rebuild the fast index again")
+
+			for i := 0; i < keys; i++ {
+				value, err := tree.Get(key(i))
+				require.NoError(t, err)
+				require.Equal(t, "1", string(value))
+			}
+
+			if !tc.overwrite {
+				return
+			}
+
+			isFastCacheEnabled, err := tree.IsFastCacheEnabled()
+			require.NoError(t, err)
+			require.True(t, isFastCacheEnabled)
+
+			_, err = tree.Set(key(0), []byte("next"))
+			require.NoError(t, err)
+			_, version, err := tree.SaveVersion()
+			require.NoError(t, err)
+			require.Equal(t, int64(2), version)
+			value, err := tree.Get(key(0))
+			require.NoError(t, err)
+			require.Equal(t, "next", string(value))
+			value, err = tree.Get(key(1))
+			require.NoError(t, err)
+			require.Equal(t, "1", string(value))
+		})
+	}
+}
+
+var errFailedGet = errors.New("failed get")
+
+// getFailDB fails the Get of failKey.
+type getFailDB struct {
+	dbm.DB
+	failKey []byte
+}
+
+func (db *getFailDB) Get(key []byte) ([]byte, error) {
+	if db.failKey != nil && bytes.Equal(key, db.failKey) {
+		return nil, errFailedGet
+	}
+	return db.DB.Get(key)
+}
+
 func setupTreeAndMirror(t *testing.T, numEntries int, skipFastStorageUpgrade bool) (*MutableTree, [][]string) {
 	db := dbm.NewMemDB()
 

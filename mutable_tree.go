@@ -593,19 +593,26 @@ func (tree *MutableTree) enableFastStorageAndCommit() error {
 	}
 
 	// The fast index serves the latest version only, and LoadVersion of an older version leaves the tree at that older one.
-	latest := tree.ImmutableTree
-	if tree.version != latestVersion {
-		if latest, err = tree.GetImmutable(latestVersion); err != nil {
+	// A SaveVersion that crashed can leave a latest version without a root, so the newest version that has one is read.
+	indexSource := tree.ImmutableTree
+	for version := latestVersion; version > tree.version; version-- {
+		immutable, err := tree.GetImmutable(version)
+		if errors.Is(err, ErrVersionDoesNotExist) {
+			continue
+		}
+		if err != nil {
 			return err
 		}
+		indexSource = immutable
+		break
 	}
 
-	itr := NewIterator(nil, nil, true, latest)
+	itr := NewIterator(nil, nil, true, indexSource)
 	defer itr.Close()
 	var upgradedFastNodes uint64
 	for ; itr.Valid(); itr.Next() {
 		upgradedFastNodes++
-		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), latestVersion)); err != nil {
+		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), indexSource.version)); err != nil {
 			return err
 		}
 	}
