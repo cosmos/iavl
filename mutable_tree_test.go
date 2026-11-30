@@ -839,6 +839,9 @@ func TestUpgradeStorageToFast_DbErrorEnableFastStorage_Failure(t *testing.T) {
 	tree := NewMutableTree(dbMock, 0, false, NewNopLogger())
 	require.NotNil(t, tree)
 
+	// Pretend that we called Load and have the latest state in the tree
+	tree.version = 1
+
 	isFastCacheEnabled, err := tree.IsFastCacheEnabled()
 	require.NoError(t, err)
 	require.False(t, isFastCacheEnabled)
@@ -1215,6 +1218,233 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 			require.Equal(t, len(mirror), i)
 		})
 	}
+}
+
+func TestUpgradeStorageToFast_OlderVersionLoaded(t *testing.T) {
+	version1 := map[string]string{"a": "1", "b": "1"}
+	version2 := map[string]string{"a": "2", "c": "2"}
+
+	testCases := []struct {
+		name                     string
+		fastNodesSavedInVersion1 bool
+		overwrite                bool
+	}{
+		{"fast storage never enabled", false, false},
+		{"fast index left at version 1", true, false},
+		{"fast storage never enabled, overwriting", false, true},
+		{"fast index left at version 1, overwriting", true, true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := dbm.NewMemDB()
+
+			saveVersion := func(saveFastNodes bool, change func(tree *MutableTree)) {
+				tree := NewMutableTree(db, 0, !saveFastNodes, NewNopLogger())
+				_, err := tree.Load()
+				require.NoError(t, err)
+				change(tree)
+				_, _, err = tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			saveVersion(tc.fastNodesSavedInVersion1, func(tree *MutableTree) {
+				for key, value := range version1 {
+					_, err := tree.Set([]byte(key), []byte(value))
+					require.NoError(t, err)
+				}
+			})
+			// Version 2 is saved without fast nodes, so the fast index needs a rebuild on the next load.
+			saveVersion(false, func(tree *MutableTree) {
+				_, err := tree.Set([]byte("a"), []byte("2"))
+				require.NoError(t, err)
+				_, removed, err := tree.Remove([]byte("b"))
+				require.NoError(t, err)
+				require.True(t, removed)
+				_, err = tree.Set([]byte("c"), []byte("2"))
+				require.NoError(t, err)
+			})
+
+			requireContent := func(tree *ImmutableTree, wantFastIndex bool, want map[string]string) {
+				t.Helper()
+
+				itr, err := tree.Iterator(nil, nil, true)
+				require.NoError(t, err)
+				defer itr.Close()
+				_, isFast := itr.(*FastIterator)
+				require.Equal(t, wantFastIndex, isFast)
+
+				got := map[string]string{}
+				for ; itr.Valid(); itr.Next() {
+					got[string(itr.Key())] = string(itr.Value())
+				}
+				require.NoError(t, itr.Error())
+				require.Equal(t, want, got)
+
+				for _, key := range []string{"a", "b", "c"} {
+					value, err := tree.Get([]byte(key))
+					require.NoError(t, err)
+					wantValue, ok := want[key]
+					require.Equal(t, ok, value != nil, key)
+					require.Equal(t, wantValue, string(value), key)
+				}
+			}
+
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			isUpgradeable, err := tree.IsUpgradeable()
+			require.NoError(t, err)
+			require.True(t, isUpgradeable)
+
+			latestVersion, wantLatest := int64(2), version2
+			if tc.overwrite {
+				// Version 2 is deleted, which leaves version 1 as the latest.
+				require.NoError(t, tree.LoadVersionForOverwriting(1))
+				latestVersion, wantLatest = 1, version1
+			} else {
+				_, err = tree.LoadVersion(1)
+				require.NoError(t, err)
+				requireContent(tree.ImmutableTree, false, version1)
+			}
+			latest, err := tree.GetImmutable(latestVersion)
+			require.NoError(t, err)
+			requireContent(latest, true, wantLatest)
+
+			// The rebuilt index is stored as the latest version's, so a later load does not rebuild it.
+			reopened := NewMutableTree(db, 0, false, NewNopLogger())
+			isUpgradeable, err = reopened.IsUpgradeable()
+			require.NoError(t, err)
+			require.False(t, isUpgradeable)
+			_, err = reopened.Load()
+			require.NoError(t, err)
+			requireContent(reopened.ImmutableTree, true, wantLatest)
+
+			// A fast node may answer for versions from its own onwards, so it must carry the version it was built from.
+			value, err := reopened.GetVersioned([]byte("a"), 1)
+			require.NoError(t, err)
+			require.Equal(t, version1["a"], string(value))
+		})
+	}
+}
+
+func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
+	const keys = 50
+	key := func(i int) []byte { return []byte(fmt.Sprintf("k%02d", i)) }
+
+	testCases := []struct {
+		name           string
+		rootedVersions int64
+		overwrite      bool
+		failRootRead   bool
+	}{
+		{"LoadVersion of the newest rooted version", 1, false, false},
+		{"LoadVersion of the oldest of three rooted versions", 3, false, false},
+		{"LoadVersionForOverwriting to the newest rooted version", 1, true, false},
+		{"LoadVersionForOverwriting to the oldest of three rooted versions", 3, true, false},
+		{"LoadVersion when the root of the crashed version cannot be read", 1, false, true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &getFailDB{DB: dbm.NewMemDB()}
+			crashedVersion := tc.rootedVersions + 1
+
+			// The low flush threshold writes part of the last version before its root, as a SaveVersion that crashed does.
+			crashed := NewMutableTree(db, 0, true, NewNopLogger(), FlushThresholdOption(200))
+			setAll := func(version int64) {
+				for i := 0; i < keys; i++ {
+					_, err := crashed.Set(key(i), []byte(strconv.FormatInt(version, 10)))
+					require.NoError(t, err)
+				}
+			}
+			for version := int64(1); version <= tc.rootedVersions; version++ {
+				setAll(version)
+				_, _, err := crashed.SaveVersion()
+				require.NoError(t, err)
+			}
+			setAll(crashedVersion)
+			require.NoError(t, crashed.saveNewNodes(crashedVersion))
+
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			latestVersion, err := tree.ndb.getLatestVersion()
+			require.NoError(t, err)
+			require.Equal(t, crashedVersion, latestVersion, "no node of the crashed version reached the DB")
+			_, err = tree.ndb.GetRoot(crashedVersion)
+			require.ErrorIs(t, err, ErrVersionDoesNotExist, "the root of the crashed version reached the DB")
+
+			if tc.failRootRead {
+				db.failKey = nodeKeyFormat.Key(GetRootKey(crashedVersion))
+			}
+			indexedVersion := tc.rootedVersions
+			if tc.overwrite {
+				err = tree.LoadVersionForOverwriting(1)
+				indexedVersion = 1
+			} else {
+				_, err = tree.LoadVersion(1)
+			}
+			if tc.failRootRead {
+				require.ErrorIs(t, err, errFailedGet)
+				return
+			}
+			require.NoError(t, err)
+
+			fastItr := NewFastIterator(nil, nil, true, tree.ndb)
+			indexed := 0
+			for ; fastItr.Valid(); fastItr.Next() {
+				require.Equal(t, strconv.FormatInt(indexedVersion, 10), string(fastItr.Value()), "fast node %q", fastItr.Key())
+				indexed++
+			}
+			require.NoError(t, fastItr.Error())
+			require.NoError(t, fastItr.Close())
+			require.Equal(t, keys, indexed)
+			fastNode, err := tree.ndb.GetFastNode(key(0))
+			require.NoError(t, err)
+			require.Equal(t, indexedVersion, fastNode.GetVersionLastUpdatedAt(), "Get skips a fast node stamped above the version it reads")
+
+			isUpgradeable, err := tree.IsUpgradeable()
+			require.NoError(t, err)
+			require.False(t, isUpgradeable, "the next load would rebuild the fast index again")
+
+			for i := 0; i < keys; i++ {
+				value, err := tree.Get(key(i))
+				require.NoError(t, err)
+				require.Equal(t, "1", string(value))
+			}
+
+			if !tc.overwrite {
+				return
+			}
+
+			isFastCacheEnabled, err := tree.IsFastCacheEnabled()
+			require.NoError(t, err)
+			require.True(t, isFastCacheEnabled)
+
+			_, err = tree.Set(key(0), []byte("next"))
+			require.NoError(t, err)
+			_, version, err := tree.SaveVersion()
+			require.NoError(t, err)
+			require.Equal(t, int64(2), version)
+			value, err := tree.Get(key(0))
+			require.NoError(t, err)
+			require.Equal(t, "next", string(value))
+			value, err = tree.Get(key(1))
+			require.NoError(t, err)
+			require.Equal(t, "1", string(value))
+		})
+	}
+}
+
+var errFailedGet = errors.New("failed get")
+
+// getFailDB fails the Get of failKey.
+type getFailDB struct {
+	dbm.DB
+	failKey []byte
+}
+
+func (db *getFailDB) Get(key []byte) ([]byte, error) {
+	if db.failKey != nil && bytes.Equal(key, db.failKey) {
+		return nil, errFailedGet
+	}
+	return db.DB.Get(key)
 }
 
 func setupTreeAndMirror(t *testing.T, numEntries int, skipFastStorageUpgrade bool) (*MutableTree, [][]string) {
