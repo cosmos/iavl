@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cosmos/iavl/fastnode"
@@ -1476,4 +1477,131 @@ func TestReferenceRootPruning(t *testing.T) {
 
 	_, err = tree.Set([]byte("foo"), []byte("bar*"))
 	require.NoError(t, err)
+}
+
+func TestSavedVersionReadsDuringWrites(t *testing.T) {
+	const (
+		numKeys         = 32
+		minVersionsRead = 20
+		// Stops the writer if the reader never gets scheduled.
+		maxVersions = 5000
+	)
+	keys := make([][]byte, numKeys)
+	for i := range keys {
+		keys[i] = []byte(fmt.Sprintf("key-%02d", i))
+	}
+
+	testCases := []struct {
+		name                   string
+		skipFastStorageUpgrade bool
+	}{
+		{"fast storage", false},
+		{"no fast storage", true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// With a node cache, a saved tree shares its node objects with the working tree.
+			tree := NewMutableTree(dbm.NewMemDB(), 1000, tc.skipFastStorageUpgrade, NewNopLogger())
+			var savedVersion atomic.Int64
+			writeVersion := func(version int64) {
+				_, _, err := tree.Remove(keys[version%numKeys])
+				require.NoError(t, err)
+				value := []byte(strconv.FormatInt(version, 10))
+				for _, key := range keys {
+					_, err := tree.Set(key, value)
+					require.NoError(t, err)
+					// Lets the reader run between writes on a single CPU.
+					runtime.Gosched()
+				}
+				_, _, err = tree.SaveVersion()
+				require.NoError(t, err)
+				savedVersion.Store(version)
+			}
+			writeVersion(1)
+
+			readVersion := func(version int64) error {
+				saved, err := tree.GetImmutable(version)
+				if err != nil {
+					return err
+				}
+				want := []byte(strconv.FormatInt(version, 10))
+				for _, key := range keys {
+					value, err := saved.Get(key)
+					if err != nil {
+						return err
+					}
+					if !bytes.Equal(value, want) {
+						return fmt.Errorf("version %d key %s: got value %q, want %q", version, key, value, want)
+					}
+					proof, err := saved.GetMembershipProof(key)
+					if err != nil {
+						return err
+					}
+					verified, err := saved.VerifyMembership(proof, key)
+					if err != nil {
+						return err
+					}
+					if !verified {
+						return fmt.Errorf("version %d key %s: membership proof does not verify", version, key)
+					}
+				}
+				itr, err := saved.Iterator(nil, nil, true)
+				if err != nil {
+					return err
+				}
+				defer itr.Close()
+				count := 0
+				for ; itr.Valid(); itr.Next() {
+					if !bytes.Equal(itr.Value(), want) {
+						return fmt.Errorf("version %d key %s: iterated value %q, want %q", version, itr.Key(), itr.Value(), want)
+					}
+					count++
+				}
+				if count != numKeys {
+					return fmt.Errorf("version %d: iterated %d keys, want %d", version, count, numKeys)
+				}
+				return itr.Error()
+			}
+
+			var (
+				versionsRead atomic.Int64
+				readerFailed atomic.Bool
+			)
+			done := make(chan struct{})
+			stopReader := sync.OnceFunc(func() { close(done) })
+			defer stopReader()
+			readerErr := make(chan error, 1)
+			go func() {
+				readerErr <- func() error {
+					var last int64
+					for {
+						select {
+						case <-done:
+							return nil
+						default:
+						}
+						version := savedVersion.Load()
+						if err := readVersion(version); err != nil {
+							readerFailed.Store(true)
+							return err
+						}
+						if version != last {
+							versionsRead.Add(1)
+							last = version
+						}
+						// Lets the writer run between reads on a single CPU.
+						runtime.Gosched()
+					}
+				}()
+			}()
+
+			for v := int64(2); !readerFailed.Load() && versionsRead.Load() < minVersionsRead && v <= maxVersions; v++ {
+				writeVersion(v)
+			}
+			stopReader()
+			require.NoError(t, <-readerErr)
+			require.GreaterOrEqual(t, versionsRead.Load(), int64(minVersionsRead), "reader saw too few versions to overlap the writes")
+		})
+	}
 }
