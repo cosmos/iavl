@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -381,6 +382,11 @@ func TestMutableTree_Version(t *testing.T) {
 	v, err := tree.GetLatestVersion()
 	require.NoError(t, err)
 	require.Equal(t, int64(2), v)
+
+	// Callers such as the SDK wrap a saved version in a struct literal to build proofs.
+	iTree, err := tree.GetImmutable(1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), (&MutableTree{ImmutableTree: iTree}).Version())
 }
 
 func checkGetVersioned(t *testing.T, tree *MutableTree, version int64, key, value []byte) {
@@ -1517,4 +1523,94 @@ func TestMutableTree_InitialVersionZero(t *testing.T) {
 	_, version, err := tree.SaveVersion()
 	require.NoError(t, err)
 	require.Equal(t, int64(0), version)
+}
+
+func TestLatestVersionReadsDuringSaveVersion(t *testing.T) {
+	const (
+		minVersionsSeen = 50
+		// Stops the writer if the reader has failed or never gets scheduled.
+		maxSaves = 20000
+	)
+	key := []byte("k")
+	type hashRead struct {
+		hash                        string
+		versionBefore, versionAfter int64
+	}
+
+	testCases := []struct {
+		name                   string
+		skipFastStorageUpgrade bool
+	}{
+		{"fast storage", false},
+		{"no fast storage", true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tree := setupMutableTree(tc.skipFastStorageUpgrade)
+			savedVersions := make(map[string]int64)
+			save := func(version int64) {
+				_, err := tree.Set(key, []byte(strconv.FormatInt(version, 10)))
+				require.NoError(t, err)
+				hash, _, err := tree.SaveVersion()
+				require.NoError(t, err)
+				savedVersions[string(hash)] = version
+			}
+			save(1)
+
+			var versionsSeen atomic.Int64
+			var hashReads []hashRead
+			done := make(chan struct{})
+			stopReader := sync.OnceFunc(func() { close(done) })
+			defer stopReader()
+			readerErr := make(chan error, 1)
+			go func() {
+				readerErr <- func() error {
+					var last hashRead
+					for {
+						select {
+						case <-done:
+							return nil
+						default:
+						}
+						version := tree.Version()
+						// Lets a save land between the two reads, so -race on one CPU catches GetVersioned reading the working tree.
+						runtime.Gosched()
+						value, err := tree.GetVersioned(key, version)
+						if err != nil {
+							return err
+						}
+						if want := strconv.FormatInt(version, 10); string(value) != want {
+							return fmt.Errorf("version %d: got value %q, want %q", version, value, want)
+						}
+						read := hashRead{hash: string(tree.Hash()), versionBefore: version, versionAfter: tree.Version()}
+						if read != last {
+							if version != last.versionBefore {
+								versionsSeen.Add(1)
+							}
+							hashReads = append(hashReads, read)
+							last = read
+						}
+						// Lets the writer run between reads on a single CPU.
+						runtime.Gosched()
+					}
+				}()
+			}()
+
+			for v := int64(2); versionsSeen.Load() < minVersionsSeen && v <= maxSaves; v++ {
+				save(v)
+				// Lets the reader run between saves on a single CPU.
+				runtime.Gosched()
+			}
+			stopReader()
+			require.NoError(t, <-readerErr)
+			require.GreaterOrEqual(t, versionsSeen.Load(), int64(minVersionsSeen), "reader saw too few versions while SaveVersion ran")
+			for _, read := range hashReads {
+				hashVersion, ok := savedVersions[read.hash]
+				require.True(t, ok, "Hash returned %X, which no SaveVersion returned", read.hash)
+				require.True(t, read.versionBefore <= hashVersion && hashVersion <= read.versionAfter,
+					"Hash returned version %d's hash while Version was %d..%d", hashVersion, read.versionBefore, read.versionAfter)
+			}
+		})
+	}
 }

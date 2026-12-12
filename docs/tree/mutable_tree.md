@@ -10,7 +10,7 @@ The MutableTree stores the last saved ImmutableTree and the current working tree
 // MutableTree is a persistent tree which keeps track of versions.
 type MutableTree struct {
 	*ImmutableTree                                     // The current, working tree.
-	lastSaved                *ImmutableTree            // The most recently saved tree.
+	lastSaved                atomic.Pointer[ImmutableTree] // The most recently saved tree.
 	unsavedFastNodeAdditions map[string]*fastnode.Node // FastNodes that have not yet been saved to disk
 	unsavedFastNodeRemovals  map[string]interface{}    // FastNodes that have not yet been removed from disk
 	ndb                      *nodeDB
@@ -341,7 +341,7 @@ If the root is not empty. Then `SaveVersion` will iterate the tree and save new 
 
 `SaveVersion` also calls `nodeDB.Commit`, this ensures that any batched writes from the last save gets committed to the appropriate databases.
 
-`tree.version` gets incremented and it will set the lastSaved `ImmutableTree` to the current working tree, and clone the tree to allow for future updates on the next working tree. 
+`tree.version` gets incremented and it will publish a clone of the current working tree as `lastSaved`, to allow for future updates on the next working tree. `Version`, `Hash` and `GetVersioned` read `lastSaved` instead of the working tree, so they can run during `SaveVersion`, unless the tree still holds pre-v1 legacy nodes.
 
 Lastly, it returns the tree's hash, the latest version, and nil for error.
 
