@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- [#1177](https://github.com/cosmos/iavl/pull/1177) Make `Version`, `Hash` and `GetVersioned` safe during `SaveVersion`.
+
 ## 1.2.9, November 13, 2026
 
 ### Bug Fixes 
