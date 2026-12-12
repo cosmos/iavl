@@ -293,26 +293,19 @@ func (node *Node) String() string {
 }
 
 // clone creates a shallow copy of a node with its hash set to nil.
+// It must not write to node: readers of a saved version share saved nodes through the node cache.
 func (node *Node) clone(tree *MutableTree) (*Node, error) {
 	if node.isLeaf() {
 		return nil, ErrCloneLeafNode
 	}
 
-	// ensure get children
-	var err error
-	leftNode := node.leftNode
-	rightNode := node.rightNode
-	if node.nodeKey != nil {
-		leftNode, err = node.getLeftNode(tree.ImmutableTree)
-		if err != nil {
-			return nil, err
-		}
-		rightNode, err = node.getRightNode(tree.ImmutableTree)
-		if err != nil {
-			return nil, err
-		}
-		node.leftNode = nil
-		node.rightNode = nil
+	leftNode, err := node.getLeftNode(tree.ImmutableTree)
+	if err != nil {
+		return nil, err
+	}
+	rightNode, err := node.getRightNode(tree.ImmutableTree)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Node{

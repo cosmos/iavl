@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+- [#1176](https://github.com/cosmos/iavl/pull/1176) Stop `Node.clone` writing to the saved node.
+
 ### Improvements
 
 ## v1.3.6, April 6, 2026
