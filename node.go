@@ -299,19 +299,13 @@ func (node *Node) clone(tree *MutableTree) (*Node, error) {
 		return nil, ErrCloneLeafNode
 	}
 
-	// ensure get children
-	var err error
-	leftNode := node.leftNode
-	rightNode := node.rightNode
-	if node.nodeKey != nil {
-		leftNode, err = node.getLeftNode(tree.ImmutableTree)
-		if err != nil {
-			return nil, err
-		}
-		rightNode, err = node.getRightNode(tree.ImmutableTree)
-		if err != nil {
-			return nil, err
-		}
+	leftNode, err := node.getLeftNode(tree.ImmutableTree)
+	if err != nil {
+		return nil, err
+	}
+	rightNode, err := node.getRightNode(tree.ImmutableTree)
+	if err != nil {
+		return nil, err
 	}
 
 	return &Node{

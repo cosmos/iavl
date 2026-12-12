@@ -4,7 +4,7 @@
 
 ### Bug Fixes
 
-- [#1176](https://github.com/cosmos/iavl/pull/1176) Stop `Set` and `Remove` from writing to saved nodes that readers of a saved version share.
+- [#1176](https://github.com/cosmos/iavl/pull/1176) Stop `Node.clone` writing to the saved node.
 
 ### Improvements
 
