@@ -1073,6 +1073,7 @@ func (tree *MutableTree) saveNewNodes(version int64) error {
 		if err := tree.ndb.SaveNode(node); err != nil {
 			return err
 		}
+		// Saved nodes hold no child pointers: clone and readers of a saved version rely on it.
 		node.leftNode, node.rightNode = nil, nil
 	}
 
