@@ -539,11 +539,15 @@ func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
 	return latestVersion, nil
 }
 
-// LoadVersionForOverwriting attempts to load a tree at a previously committed
-// version, or the latest version below it. Any versions greater than targetVersion will be deleted.
+// LoadVersionForOverwriting loads targetVersion and deletes every later version.
+// As in LoadVersion, a target of 0 or less means the latest version.
 func (tree *MutableTree) LoadVersionForOverwriting(targetVersion int64) error {
-	if _, err := tree.LoadVersion(targetVersion); err != nil {
+	latestVersion, err := tree.LoadVersion(targetVersion)
+	if err != nil {
 		return err
+	}
+	if targetVersion <= 0 {
+		targetVersion = latestVersion
 	}
 
 	if err := tree.ndb.DeleteVersionsFrom(targetVersion + 1); err != nil {
