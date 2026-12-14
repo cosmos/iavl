@@ -4,7 +4,7 @@
 
 ### Bug Fixes
 
-- [#1177](https://github.com/cosmos/iavl/pull/1177) Make `Version`, `Hash` and `GetVersioned` safe during `SaveVersion`.
+- [#1177](https://github.com/cosmos/iavl/pull/1177) Make `Version` and `Hash` safe during `SaveVersion`.
 
 ### Improvements
 

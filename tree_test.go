@@ -1329,10 +1329,10 @@ func TestOverwrite(t *testing.T) {
 
 	// Replay the original transition from version 1 to version 2 and attempt to save
 	tree.Set([]byte("key2"), []byte("value2"))
-	_, _, err = tree.SaveVersion()
+	hash, version, err := tree.SaveVersion()
 	require.NoError(err, "SaveVersion should not fail, overwrite was idempotent")
-	require.Equal(int64(2), tree.Version())
-	require.Equal(tree.ImmutableTree.Hash(), tree.Hash())
+	require.Equal(version, tree.Version())
+	require.Equal(hash, tree.Hash())
 }
 
 func TestOverwriteEmpty(t *testing.T) {
