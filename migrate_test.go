@@ -112,7 +112,7 @@ func TestLegacyReferenceNode(t *testing.T) {
 	_, err = tree.LoadVersion(int64(legacyVersion))
 	require.NoError(t, err)
 	legacyLatestVersion := tree.root.nodeKey.version
-	legacyRoot := tree.lastSaved.Load().root
+	legacyRoot := tree.saved.Load().last.root
 
 	// Commit new versions without updates
 	_, _, err = tree.SaveVersion()

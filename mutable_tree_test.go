@@ -385,7 +385,7 @@ func TestMutableTree_Version(t *testing.T) {
 
 	iTree, err := tree.GetImmutable(1)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), (&MutableTree{ImmutableTree: iTree}).Version())
+	require.Equal(t, int64(1), iTree.Version())
 }
 
 func checkGetVersioned(t *testing.T, tree *MutableTree, version int64, key, value []byte) {
@@ -1290,7 +1290,7 @@ func TestMutableTree_GetImmutableServesLastTwoSavedFromMemory(t *testing.T) {
 		{name: "loaded older version", loaded: 2, version: 2},
 		{name: "version after the loaded one", loaded: 2, version: 3, readsRoot: true},
 		{name: "overwritten-to version", overwriteTo: 2, version: 2},
-		// Fails if publishSaved keeps a newer prevSaved after loading an older version.
+		// Fails if publishSaved keeps a newer prev after loading an older version.
 		{name: "version removed by overwriting, while it is saved again", overwriteTo: 2, latestTo: 3, version: 3, readsRoot: true},
 	}
 
@@ -1688,7 +1688,7 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 						if want := strconv.FormatInt(version, 10); string(value) != want {
 							return fmt.Errorf("version %d: got value %q, want %q", version, value, want)
 						}
-						// version-1 reads prevSaved, the tree published before lastSaved.
+						// version-1 is the previous published tree.
 						for _, v := range []int64{version, version - 1} {
 							if v < 1 {
 								continue
