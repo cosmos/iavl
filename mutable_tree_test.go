@@ -1395,7 +1395,9 @@ func TestUpgradeStorageToFast_LatestVersionWithoutRoot(t *testing.T) {
 			require.NoError(t, fastItr.Error())
 			require.NoError(t, fastItr.Close())
 			require.Equal(t, keys, indexed)
-			fastNode, err := tree.ndb.GetFastNode(key(0))
+			buf, err := tree.ndb.db.Get(tree.ndb.fastNodeKey(key(0)))
+			require.NoError(t, err)
+			fastNode, err := fastnode.DeserializeNode(key(0), buf)
 			require.NoError(t, err)
 			require.Equal(t, indexedVersion, fastNode.GetVersionLastUpdatedAt(), "Get skips a fast node stamped above the version it reads")
 
