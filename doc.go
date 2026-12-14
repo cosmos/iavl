@@ -4,7 +4,8 @@
 // The tree is not safe for concurrent use, and must be guarded by a Mutex
 // or RWLock as appropriate - the exception is immutable trees returned by
 // MutableTree.GetImmutable() which are safe for concurrent use as long as
-// the version is not deleted via DeleteVersion().
+// the version is not deleted via DeleteVersion(), and MutableTree.Version and
+// Hash, which are safe to call during SaveVersion.
 //
 // Basic usage of MutableTree:
 //

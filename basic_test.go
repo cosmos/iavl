@@ -175,11 +175,12 @@ func TestUnit(t *testing.T) {
 		updated, err := tree.Set(i2b(i), []byte{})
 		require.NoError(t, err)
 		// ensure node was added & structure is as expected.
+		saved := tree.lastSaved.Load()
 		if updated || P(tree.root, tree.ImmutableTree) != repr {
 			t.Fatalf("Adding %v to %v:\nExpected         %v\nUnexpectedly got %v updated:%v",
-				i, P(tree.lastSaved.Load().root, tree.lastSaved.Load()), repr, P(tree.root, tree.ImmutableTree), updated)
+				i, P(saved.root, saved), repr, P(tree.root, tree.ImmutableTree), updated)
 		}
-		tree.ImmutableTree = tree.lastSaved.Load().clone()
+		tree.ImmutableTree = saved.clone()
 	}
 
 	expectRemove := func(tree *MutableTree, i int, repr string) {
@@ -187,11 +188,12 @@ func TestUnit(t *testing.T) {
 		value, removed, err := tree.Remove(i2b(i))
 		require.NoError(t, err)
 		// ensure node was added & structure is as expected.
+		saved := tree.lastSaved.Load()
 		if len(value) != 0 || !removed || P(tree.root, tree.ImmutableTree) != repr {
 			t.Fatalf("Removing %v from %v:\nExpected         %v\nUnexpectedly got %v value:%v removed:%v",
-				i, P(tree.lastSaved.Load().root, tree.lastSaved.Load()), repr, P(tree.root, tree.ImmutableTree), value, removed)
+				i, P(saved.root, saved), repr, P(tree.root, tree.ImmutableTree), value, removed)
 		}
-		tree.ImmutableTree = tree.lastSaved.Load().clone()
+		tree.ImmutableTree = saved.clone()
 	}
 
 	// Test Set cases:
