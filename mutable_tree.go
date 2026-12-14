@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	corestore "cosmossdk.io/core/store"
 
@@ -25,7 +26,12 @@ type Option func(*Options)
 
 // MutableTree is a persistent tree which keeps track of versions. It is not safe for concurrent
 // use, and should be guarded by a Mutex or RWLock as appropriate. An immutable tree at a given
-// version can be returned via GetImmutable, which is safe for concurrent access.
+// version can be returned via GetImmutable, which is safe for concurrent access. Create it with
+// NewMutableTree: a struct literal has no saved tree, so Version and Hash panic.
+//
+// Version, Hash and GetImmutable read only saved trees or the node database, so they are safe to
+// call concurrently with SaveVersion. GetVersioned does not race SaveVersion either, but while the
+// save commits it can report a key that the new version deletes as missing from the previous version.
 //
 // Given and returned key/value byte slices must not be modified, since they may point to data
 // located inside IAVL which would also be modified.
@@ -34,15 +40,34 @@ type Option func(*Options)
 type MutableTree struct {
 	logger Logger
 
-	*ImmutableTree                          // The current, working tree.
-	lastSaved                *ImmutableTree // The most recently saved tree.
-	unsavedFastNodeAdditions *sync.Map      // map[string]*FastNode FastNodes that have not yet been saved to disk
-	unsavedFastNodeRemovals  *sync.Map      // map[string]interface{} FastNodes that have not yet been removed from disk
+	*ImmutableTree                                      // The current, working tree.
+	saved                    atomic.Pointer[savedTrees] // Never nil until Close.
+	unsavedFastNodeAdditions *sync.Map                  // map[string]*FastNode FastNodes that have not yet been saved to disk
+	unsavedFastNodeRemovals  *sync.Map                  // map[string]interface{} FastNodes that have not yet been removed from disk
 	ndb                      *nodeDB
 	skipFastStorageUpgrade   bool // If true, the tree will work like no fast storage and always not upgrade fast storage
 	initialVersionSet        bool
 
 	mtx sync.Mutex
+}
+
+// savedTrees is published as one value so readers never see a last and prev from different saves.
+type savedTrees struct {
+	last *ImmutableTree // The most recently saved or loaded tree.
+	prev *ImmutableTree // The tree published before last if older; else nil, as a newer one may be overwritten.
+}
+
+// at returns the published tree at version, or nil.
+func (s *savedTrees) at(version int64) *ImmutableTree {
+	switch {
+	case s == nil:
+		return nil
+	case s.last.version == version:
+		return s.last
+	case s.prev != nil && s.prev.version == version:
+		return s.prev
+	}
+	return nil
 }
 
 // NewMutableTree returns a new tree with the specified optional options.
@@ -53,18 +78,27 @@ func NewMutableTree(db corestore.KVStoreWithBatch, cacheSize int, skipFastStorag
 	}
 
 	ndb := newNodeDB(db, cacheSize, opts, lg)
-	head := &ImmutableTree{ndb: ndb, skipFastStorageUpgrade: skipFastStorageUpgrade}
-
-	return &MutableTree{
+	tree := &MutableTree{
 		logger:                   lg,
-		ImmutableTree:            head,
-		lastSaved:                head.clone(),
 		unsavedFastNodeAdditions: &sync.Map{},
 		unsavedFastNodeRemovals:  &sync.Map{},
 		ndb:                      ndb,
 		skipFastStorageUpgrade:   skipFastStorageUpgrade,
 		initialVersionSet:        opts.initialVersionSet,
 	}
+	tree.publishSaved(&ImmutableTree{ndb: ndb, skipFastStorageUpgrade: skipFastStorageUpgrade})
+	return tree
+}
+
+// publishSaved also resets the working tree to a copy; saved is shared with readers and must never be mutated.
+func (tree *MutableTree) publishSaved(saved *ImmutableTree) {
+	next := &savedTrees{last: saved}
+	// After a load of an older version, a newer published tree may hold content a later save overwrites.
+	if cur := tree.saved.Load(); cur != nil && cur.last.version < saved.version {
+		next.prev = cur.last
+	}
+	tree.saved.Store(next)
+	tree.ImmutableTree = saved.clone()
 }
 
 // IsEmpty returns whether or not the tree has any keys. Only trees that are
@@ -139,10 +173,16 @@ func (tree *MutableTree) AvailableVersions() []int {
 	return res
 }
 
-// Hash returns the hash of the latest saved version of the tree, as returned
-// by SaveVersion. If no versions have been saved, Hash returns nil.
+// Hash returns the hash of the latest saved or loaded version.
+// Before any save or load it returns the hash of an empty tree.
+// A save can land between calls to Version and Hash; use GetImmutable(version).Hash() to hash a specific version.
 func (tree *MutableTree) Hash() []byte {
-	return tree.lastSaved.Hash()
+	return tree.saved.Load().last.Hash()
+}
+
+// Version returns the version of the latest saved or loaded tree.
+func (tree *MutableTree) Version() int64 {
+	return tree.saved.Load().last.Version()
 }
 
 // WorkingHash returns the hash of the current working tree.
@@ -501,8 +541,7 @@ func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
 		}
 	}
 
-	tree.ImmutableTree = iTree
-	tree.lastSaved = iTree.clone()
+	tree.publishSaved(iTree)
 
 	if !tree.skipFastStorageUpgrade {
 		// Attempt to upgrade
@@ -514,11 +553,15 @@ func (tree *MutableTree) LoadVersion(targetVersion int64) (int64, error) {
 	return latestVersion, nil
 }
 
-// LoadVersionForOverwriting attempts to load a tree at a previously committed
-// version, or the latest version below it. Any versions greater than targetVersion will be deleted.
+// LoadVersionForOverwriting loads targetVersion and deletes every later version.
+// As in LoadVersion, a target of 0 or less means the latest version.
 func (tree *MutableTree) LoadVersionForOverwriting(targetVersion int64) error {
-	if _, err := tree.LoadVersion(targetVersion); err != nil {
+	latestVersion, err := tree.LoadVersion(targetVersion)
+	if err != nil {
 		return err
+	}
+	if targetVersion <= 0 {
+		targetVersion = latestVersion
 	}
 
 	if err := tree.ndb.DeleteVersionsFrom(targetVersion + 1); err != nil {
@@ -620,6 +663,11 @@ func (tree *MutableTree) enableFastStorageAndCommit() error {
 // GetImmutable loads an ImmutableTree at a given version for querying. The returned tree is
 // safe for concurrent access, provided the version is not deleted, e.g. via `DeleteVersion()`.
 func (tree *MutableTree) GetImmutable(version int64) (*ImmutableTree, error) {
+	// Published roots skip the DB read; VersionExists rejects deleted versions; version > 0 rejects the unsaved empty tree.
+	if saved := tree.saved.Load().at(version); saved != nil && version > 0 && tree.VersionExists(version) {
+		return saved.clone(), nil
+	}
+
 	rootNodeKey, err := tree.ndb.GetRoot(version)
 	if err != nil {
 		return nil, err
@@ -645,7 +693,7 @@ func (tree *MutableTree) GetImmutable(version int64) (*ImmutableTree, error) {
 // any unsaved modifications.
 func (tree *MutableTree) Rollback() {
 	if tree.version > 0 {
-		tree.ImmutableTree = tree.lastSaved.clone()
+		tree.ImmutableTree = tree.saved.Load().last.clone()
 	} else {
 		tree.ImmutableTree = &ImmutableTree{
 			ndb:                    tree.ndb,
@@ -664,7 +712,7 @@ func (tree *MutableTree) Rollback() {
 func (tree *MutableTree) GetVersioned(key []byte, version int64) ([]byte, error) {
 	if tree.VersionExists(version) {
 		if !tree.skipFastStorageUpgrade {
-			isFastCacheEnabled, err := tree.IsFastCacheEnabled()
+			isFastCacheEnabled, err := tree.saved.Load().last.IsFastCacheEnabled()
 			if err != nil {
 				return nil, err
 			}
@@ -730,8 +778,7 @@ func (tree *MutableTree) SaveVersion() ([]byte, int64, error) {
 		if (existingRoot == nil && tree.root == nil) || (existingRoot != nil && bytes.Equal(existingRoot.hash, newHash)) { // TODO with WorkingHash
 			tree.version = version
 			tree.root = existingRoot
-			tree.ImmutableTree = tree.clone()
-			tree.lastSaved = tree.clone()
+			tree.publishSaved(tree.clone())
 			return newHash, version, nil
 		}
 
@@ -759,9 +806,10 @@ func (tree *MutableTree) SaveVersion() ([]byte, int64, error) {
 			}
 			// it means the reference node is a legacy node
 			if tree.root.isLegacy {
-				// it will update the legacy node to the new format
-				// which ensures the reference node is not a legacy node
-				tree.root.isLegacy = false
+				// Rewrite a copy: the last saved tree and the node cache still hold the legacy node, keyed by its hash.
+				migrated := *tree.root
+				migrated.isLegacy = false
+				tree.root = &migrated
 				if err := tree.ndb.SaveNode(tree.root); err != nil {
 					return nil, 0, fmt.Errorf("failed to save the reference legacy node: %w", err)
 				}
@@ -781,8 +829,7 @@ func (tree *MutableTree) SaveVersion() ([]byte, int64, error) {
 	tree.version = version
 
 	// set new working tree
-	tree.ImmutableTree = tree.clone()
-	tree.lastSaved = tree.clone()
+	tree.publishSaved(tree.clone())
 	if !tree.skipFastStorageUpgrade {
 		tree.unsavedFastNodeAdditions = &sync.Map{}
 		tree.unsavedFastNodeRemovals = &sync.Map{}
@@ -1111,6 +1158,6 @@ func (tree *MutableTree) Close() error {
 	defer tree.mtx.Unlock()
 
 	tree.ImmutableTree = nil
-	tree.lastSaved = nil
+	tree.saved.Store(nil)
 	return tree.ndb.Close()
 }

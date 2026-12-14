@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+- [#1177](https://github.com/cosmos/iavl/pull/1177) Make `Version` and `Hash` safe during `SaveVersion`.
+
 ### Improvements
 
 ## v1.3.6, April 6, 2026
