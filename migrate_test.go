@@ -117,7 +117,6 @@ func TestLegacyReferenceNode(t *testing.T) {
 	// Commit new versions without updates
 	_, _, err = tree.SaveVersion()
 	require.NoError(t, err)
-	// Readers of the loaded version may still hold the legacy root, so the save must migrate a copy.
 	require.True(t, legacyRoot.isLegacy)
 	require.NotSame(t, legacyRoot, tree.root)
 	require.False(t, tree.root.isLegacy)
