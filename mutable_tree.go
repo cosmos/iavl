@@ -40,6 +40,7 @@ type MutableTree struct {
 
 	*ImmutableTree                                         // The current, working tree.
 	lastSaved                atomic.Pointer[ImmutableTree] // The most recently saved tree.
+	prevSaved                atomic.Pointer[ImmutableTree] // The tree published before lastSaved.
 	unsavedFastNodeAdditions *sync.Map                     // map[string]*FastNode FastNodes that have not yet been saved to disk
 	unsavedFastNodeRemovals  *sync.Map                     // map[string]interface{} FastNodes that have not yet been removed from disk
 	ndb                      *nodeDB
@@ -69,6 +70,12 @@ func NewMutableTree(db dbm.DB, cacheSize int, skipFastStorageUpgrade bool, lg Lo
 
 // publishSaved also resets the working tree to a copy; saved is shared with readers and must never be mutated.
 func (tree *MutableTree) publishSaved(saved *ImmutableTree) {
+	prev := tree.lastSaved.Load()
+	// After a load of an older version, a newer published tree may hold content a later save overwrites.
+	if prev != nil && prev.version >= saved.version {
+		prev = nil
+	}
+	tree.prevSaved.Store(prev)
 	tree.lastSaved.Store(saved)
 	tree.ImmutableTree = saved.clone()
 }
@@ -636,6 +643,13 @@ func (tree *MutableTree) enableFastStorageAndCommit() error {
 // GetImmutable loads an ImmutableTree at a given version for querying. The returned tree is
 // safe for concurrent access, provided the version is not deleted, e.g. via `DeleteVersion()`.
 func (tree *MutableTree) GetImmutable(version int64) (*ImmutableTree, error) {
+	// Published roots skip the DB read; the gate rejects deleted versions and the unsaved empty version 0.
+	for _, saved := range [...]*ImmutableTree{tree.lastSaved.Load(), tree.prevSaved.Load()} {
+		if saved != nil && saved.version == version && version > 0 && tree.VersionExists(version) {
+			return saved.clone(), nil
+		}
+	}
+
 	rootNodeKey, err := tree.ndb.GetRoot(version)
 	if err != nil {
 		return nil, err
@@ -1115,5 +1129,6 @@ func (tree *MutableTree) Close() error {
 
 	tree.ImmutableTree = nil
 	tree.lastSaved.Store(nil)
+	tree.prevSaved.Store(nil)
 	return tree.ndb.Close()
 }
