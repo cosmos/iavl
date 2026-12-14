@@ -27,9 +27,9 @@ type Option func(*Options)
 // use, and should be guarded by a Mutex or RWLock as appropriate. An immutable tree at a given
 // version can be returned via GetImmutable, which is safe for concurrent access.
 //
-// Version and Hash read only the last saved tree, so they are safe to call concurrently with
-// SaveVersion. GetVersioned does not race SaveVersion either, but while the save commits it can
-// report a key that the new version deletes as missing from the previous version.
+// Version, Hash and GetImmutable read only saved trees or the node database, so they are safe to
+// call concurrently with SaveVersion. GetVersioned does not race SaveVersion either, but while the
+// save commits it can report a key that the new version deletes as missing from the previous version.
 //
 // Given and returned key/value byte slices must not be modified, since they may point to data
 // located inside IAVL which would also be modified.
@@ -643,7 +643,7 @@ func (tree *MutableTree) enableFastStorageAndCommit() error {
 // GetImmutable loads an ImmutableTree at a given version for querying. The returned tree is
 // safe for concurrent access, provided the version is not deleted, e.g. via `DeleteVersion()`.
 func (tree *MutableTree) GetImmutable(version int64) (*ImmutableTree, error) {
-	// Published roots skip the DB read; the gate rejects deleted versions and the unsaved empty version 0.
+	// Published roots skip the DB read; VersionExists rejects deleted versions; version > 0 rejects the unsaved empty tree.
 	for _, saved := range [...]*ImmutableTree{tree.lastSaved.Load(), tree.prevSaved.Load()} {
 		if saved != nil && saved.version == version && version > 0 && tree.VersionExists(version) {
 			return saved.clone(), nil
