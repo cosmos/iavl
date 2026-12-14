@@ -1387,6 +1387,11 @@ func TestLoadVersionForOverwriting(t *testing.T) {
 	tree = NewMutableTree(mdb, 0, false, NewNopLogger())
 	require.Error(tree.LoadVersionForOverwriting(int64(maxLength * 2)))
 
+	// Target 0 loads the latest version, so it must delete nothing.
+	tree = NewMutableTree(mdb, 0, false, NewNopLogger())
+	require.NoError(tree.LoadVersionForOverwriting(0))
+	require.Len(tree.AvailableVersions(), maxLength)
+
 	tree = NewMutableTree(mdb, 0, false, NewNopLogger())
 	err := tree.LoadVersionForOverwriting(int64(maxLength / 2))
 	require.NoError(err, "LoadVersion should not fail")
