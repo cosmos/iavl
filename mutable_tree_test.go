@@ -1579,7 +1579,7 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 							}
 							hashesChecked.Add(1)
 						}
-						// Lets a save land before GetVersioned, so -race on one CPU catches it reading the working tree.
+						// Lets a save land between Version and GetVersioned on one CPU.
 						runtime.Gosched()
 						value, err := tree.GetVersioned(key, version)
 						if err != nil {

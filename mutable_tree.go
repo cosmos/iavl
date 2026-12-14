@@ -150,7 +150,7 @@ func (tree *MutableTree) AvailableVersions() []int {
 
 // Hash returns the hash of the latest saved or loaded version.
 // Before any save or load it returns the hash of an empty tree.
-// A save can land between calls to Version and Hash; use GetImmutable(version).Hash() for one version.
+// A save can land between calls to Version and Hash; use GetImmutable(version).Hash() to hash a specific version.
 func (tree *MutableTree) Hash() []byte {
 	return tree.lastSaved.Load().Hash()
 }
