@@ -357,7 +357,6 @@ func TestMutableTree_Version(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), v)
 
-	// The SDK wraps a saved version in a struct literal, which has no last saved tree.
 	iTree, err := tree.GetImmutable(1)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), (&MutableTree{ImmutableTree: iTree}).Version())
@@ -1487,8 +1486,7 @@ func TestReferenceRootPruning(t *testing.T) {
 func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 	const (
 		minVersionsSeen = 50
-		// Stops the writer if the reader has failed or never gets scheduled.
-		maxSaves = 20000
+		maxSaves        = 20000
 	)
 	key := []byte("k")
 
@@ -1551,7 +1549,6 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 							versionsSeen.Add(1)
 							last = version
 						}
-						// Lets the writer run between reads on a single CPU.
 						runtime.Gosched()
 					}
 				}()
@@ -1559,7 +1556,6 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 
 			for v := int64(2); versionsSeen.Load() < minVersionsSeen && v <= maxSaves; v++ {
 				save(v)
-				// Lets the reader run between saves on a single CPU.
 				runtime.Gosched()
 			}
 			stopReader()

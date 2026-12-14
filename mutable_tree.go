@@ -39,7 +39,7 @@ type MutableTree struct {
 	logger Logger
 
 	*ImmutableTree                                         // The current, working tree.
-	lastSaved                atomic.Pointer[ImmutableTree] // The most recently saved tree; replaced, never changed, once published.
+	lastSaved                atomic.Pointer[ImmutableTree] // The most recently saved tree.
 	unsavedFastNodeAdditions *sync.Map                     // map[string]*FastNode FastNodes that have not yet been saved to disk
 	unsavedFastNodeRemovals  *sync.Map                     // map[string]interface{} FastNodes that have not yet been removed from disk
 	ndb                      *nodeDB
@@ -67,8 +67,7 @@ func NewMutableTree(db dbm.DB, cacheSize int, skipFastStorageUpgrade bool, lg Lo
 	return tree
 }
 
-// publishSaved also resets the working tree to a copy of saved; saved is shared with concurrent
-// readers, so it must not be mutated after this call.
+// publishSaved also resets the working tree to a copy; saved is shared with readers and must never be mutated.
 func (tree *MutableTree) publishSaved(saved *ImmutableTree) {
 	tree.lastSaved.Store(saved)
 	tree.ImmutableTree = saved.clone()
