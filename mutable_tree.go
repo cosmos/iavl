@@ -67,7 +67,8 @@ func NewMutableTree(db dbm.DB, cacheSize int, skipFastStorageUpgrade bool, lg Lo
 	return tree
 }
 
-// saved is shared with concurrent readers, so it must not be mutated after this call.
+// publishSaved also resets the working tree to a copy of saved; saved is shared with concurrent
+// readers, so it must not be mutated after this call.
 func (tree *MutableTree) publishSaved(saved *ImmutableTree) {
 	tree.lastSaved.Store(saved)
 	tree.ImmutableTree = saved.clone()
@@ -773,7 +774,7 @@ func (tree *MutableTree) SaveVersion() ([]byte, int64, error) {
 			}
 			// it means the reference node is a legacy node
 			if tree.root.isLegacy {
-				// Rewrite a copy in the new format; the legacy node stays shared with the last saved tree.
+				// Rewrite a copy: the last saved tree and the node cache still hold the legacy node, keyed by its hash.
 				migrated := *tree.root
 				migrated.isLegacy = false
 				tree.root = &migrated
