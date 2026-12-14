@@ -1250,6 +1250,108 @@ func TestUpgradeStorageToFast_Delete_Stale_Success(t *testing.T) {
 	}
 }
 
+var errFailedGet = errors.New("failed get")
+
+// getFailDB fails the Get of failKey.
+type getFailDB struct {
+	dbm.DB
+	failKey []byte
+}
+
+func (db *getFailDB) Get(key []byte) ([]byte, error) {
+	if db.failKey != nil && bytes.Equal(key, db.failKey) {
+		return nil, errFailedGet
+	}
+	return db.DB.Get(key)
+}
+
+func TestMutableTree_GetImmutableServesLastTwoSavedFromMemory(t *testing.T) {
+	const savedVersions = 3
+	key := []byte("key")
+	testCases := []struct {
+		name string
+		// loaded is the version a new tree loads; 0 keeps the tree that saved every version.
+		loaded int64
+		// overwriteTo reloads the tree that saved every version with LoadVersionForOverwriting.
+		overwriteTo int64
+		// latestTo moves the latest version forward, as SaveVersion does just before it publishes the new tree.
+		latestTo  int64
+		deleteTo  int64
+		version   int64
+		readsRoot bool
+		// saveAfter saves another version after GetImmutable, which must not change the returned tree.
+		saveAfter bool
+	}{
+		{name: "latest saved version", version: 3},
+		{name: "latest saved version, then save another", version: 3, saveAfter: true},
+		{name: "previous saved version", version: 2},
+		{name: "older version", version: 1, readsRoot: true},
+		{name: "deleted previous version", deleteTo: 2, version: 2, readsRoot: true},
+		{name: "loaded older version", loaded: 2, version: 2},
+		{name: "version after the loaded one", loaded: 2, version: 3, readsRoot: true},
+		{name: "overwritten-to version", overwriteTo: 2, version: 2},
+		{name: "version removed by overwriting, while it is saved again", overwriteTo: 2, latestTo: 3, version: 3, readsRoot: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			db := &getFailDB{DB: dbm.NewMemDB()}
+			tree := NewMutableTree(db, 0, false, NewNopLogger())
+			hashes := make(map[int64][]byte, savedVersions)
+			for v := int64(1); v <= savedVersions; v++ {
+				_, err := tree.Set(key, []byte(strconv.FormatInt(v, 10)))
+				require.NoError(t, err)
+				hashes[v], _, err = tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			if tc.loaded > 0 {
+				tree = NewMutableTree(db, 0, false, NewNopLogger())
+				_, err := tree.LoadVersion(tc.loaded)
+				require.NoError(t, err)
+			}
+			if tc.overwriteTo > 0 {
+				require.NoError(t, tree.LoadVersionForOverwriting(tc.overwriteTo))
+			}
+			if tc.latestTo > 0 {
+				tree.ndb.resetLatestVersion(tc.latestTo)
+			}
+			if tc.deleteTo > 0 {
+				require.NoError(t, tree.DeleteVersionsTo(tc.deleteTo))
+			}
+
+			db.failKey = nodeKeyFormat.Key(GetRootKey(tc.version))
+			immutable, err := tree.GetImmutable(tc.version)
+			if tc.readsRoot {
+				require.ErrorIs(t, err, errFailedGet)
+				return
+			}
+			require.NoError(t, err)
+			if tc.saveAfter {
+				_, err := tree.Set(key, []byte("next"))
+				require.NoError(t, err)
+				_, _, err = tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.version, immutable.Version())
+			require.Equal(t, hashes[tc.version], immutable.Hash())
+			value, err := immutable.Get(key)
+			require.NoError(t, err)
+			require.Equal(t, strconv.FormatInt(tc.version, 10), string(value))
+
+			// A caller changing its tree must not change the tree the next caller gets.
+			immutable.root = nil
+			again, err := tree.GetImmutable(tc.version)
+			require.NoError(t, err)
+			require.Equal(t, hashes[tc.version], again.Hash())
+		})
+	}
+
+	t.Run("version 0 of an empty tree does not exist", func(t *testing.T) {
+		_, err := NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger()).GetImmutable(0)
+		require.ErrorIs(t, err, ErrVersionDoesNotExist)
+	})
+}
+
 func setupTreeAndMirror(t *testing.T, numEntries int, skipFastStorageUpgrade bool) (*MutableTree, [][]string) {
 	db := dbm.NewMemDB()
 
@@ -1542,11 +1644,13 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			tree := setupMutableTree(tc.skipFastStorageUpgrade)
+			var savedHashes sync.Map // version -> hash returned by SaveVersion
 			save := func(version int64) {
 				_, err := tree.Set(key, []byte(strconv.FormatInt(version, 10)))
 				require.NoError(t, err)
-				_, _, err = tree.SaveVersion()
+				hash, _, err := tree.SaveVersion()
 				require.NoError(t, err)
+				savedHashes.Store(version, hash)
 			}
 			save(1)
 
@@ -1567,12 +1671,9 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 						version := tree.Version()
 						hash := tree.Hash()
 						// Saves only move Version forward, so an unchanged Version means Hash read that version.
-						if tree.Version() == version {
-							saved, err := tree.GetImmutable(version)
-							if err != nil {
-								return err
-							}
-							if want := saved.Hash(); !bytes.Equal(hash, want) {
+						// A version published but not yet returned by SaveVersion has no recorded hash.
+						if want, ok := savedHashes.Load(version); ok && tree.Version() == version {
+							if !bytes.Equal(hash, want.([]byte)) {
 								return fmt.Errorf("version %d: Hash %X, want %X", version, hash, want)
 							}
 							hashesChecked.Add(1)

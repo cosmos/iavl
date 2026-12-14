@@ -1802,7 +1802,13 @@ func TestNodeCacheStatisic(t *testing.T) {
 				_, err := mt.Set(key, iavlrand.RandBytes(10))
 				require.NoError(t, err)
 			}
-			_, ver, _ := mt.SaveVersion()
+			_, ver, err := mt.SaveVersion()
+			require.NoError(t, err)
+			// GetImmutable serves the last two saved roots from memory, so only an older version fetches its root node.
+			for i := 0; i < 2; i++ {
+				_, _, err = mt.SaveVersion()
+				require.NoError(t, err)
+			}
 			it, err := mt.GetImmutable(ver)
 			require.NoError(t, err)
 
