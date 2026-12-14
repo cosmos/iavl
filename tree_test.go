@@ -1391,9 +1391,15 @@ func TestLoadVersionForOverwriting(t *testing.T) {
 	tree = NewMutableTree(mdb, 0, false, NewNopLogger())
 	require.NoError(tree.LoadVersionForOverwriting(0))
 	require.Len(tree.AvailableVersions(), maxLength)
+	latest, err := tree.GetImmutable(int64(maxLength))
+	require.NoError(err)
+	value, err := latest.Get([]byte("key" + strconv.Itoa(maxLength)))
+	require.NoError(err)
+	require.Equal([]byte("value"+strconv.Itoa(maxLength)), value)
+	require.NoError(NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger()).LoadVersionForOverwriting(0))
 
 	tree = NewMutableTree(mdb, 0, false, NewNopLogger())
-	err := tree.LoadVersionForOverwriting(int64(maxLength / 2))
+	err = tree.LoadVersionForOverwriting(int64(maxLength / 2))
 	require.NoError(err, "LoadVersion should not fail")
 
 	for version := 1; version <= maxLength/2; version++ {
