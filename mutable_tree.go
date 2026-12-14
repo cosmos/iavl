@@ -26,7 +26,8 @@ type Option func(*Options)
 
 // MutableTree is a persistent tree which keeps track of versions. It is not safe for concurrent
 // use, and should be guarded by a Mutex or RWLock as appropriate. An immutable tree at a given
-// version can be returned via GetImmutable, which is safe for concurrent access.
+// version can be returned via GetImmutable, which is safe for concurrent access. Create it with
+// NewMutableTree: a struct literal has no saved tree, so Version and Hash panic.
 //
 // Version, Hash and GetImmutable read only saved trees or the node database, so they are safe to
 // call concurrently with SaveVersion. GetVersioned does not race SaveVersion either, but while the
@@ -53,7 +54,7 @@ type MutableTree struct {
 // savedTrees is published as one value so readers never see a last and prev from different saves.
 type savedTrees struct {
 	last *ImmutableTree // The most recently saved or loaded tree.
-	prev *ImmutableTree // The tree saved before last; nil when a later save may overwrite its version.
+	prev *ImmutableTree // The tree published before last if older; else nil, as a newer one may be overwritten.
 }
 
 // at returns the published tree at version, or nil.

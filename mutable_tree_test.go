@@ -383,9 +383,9 @@ func TestMutableTree_Version(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), v)
 
-	iTree, err := tree.GetImmutable(1)
+	_, err = tree.LoadVersion(1)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), iTree.Version())
+	require.Equal(t, int64(1), tree.Version())
 }
 
 func checkGetVersioned(t *testing.T, tree *MutableTree, version int64, key, value []byte) {
