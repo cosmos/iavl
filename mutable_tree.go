@@ -67,7 +67,7 @@ func NewMutableTree(db dbm.DB, cacheSize int, skipFastStorageUpgrade bool, lg Lo
 	return tree
 }
 
-// publishSaved makes saved the last saved tree and starts the working tree from a copy of it.
+// saved is shared with concurrent readers, so it must not be mutated after this call.
 func (tree *MutableTree) publishSaved(saved *ImmutableTree) {
 	tree.lastSaved.Store(saved)
 	tree.ImmutableTree = saved.clone()
@@ -143,7 +143,7 @@ func (tree *MutableTree) AvailableVersions() []int {
 
 // Hash returns the hash of the latest saved or loaded version.
 // Before any save or load it returns the hash of an empty tree.
-// A save can land between calls to Version and Hash; GetImmutable(version).Hash() matches a version.
+// A save can land between calls to Version and Hash; use GetImmutable(version).Hash() for one version.
 func (tree *MutableTree) Hash() []byte {
 	return tree.lastSaved.Load().Hash()
 }

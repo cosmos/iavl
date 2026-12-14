@@ -1511,7 +1511,7 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 			}
 			save(1)
 
-			var versionsSeen atomic.Int64
+			var versionsSeen, hashesChecked atomic.Int64
 			done := make(chan struct{})
 			stopReader := sync.OnceFunc(func() { close(done) })
 			defer stopReader()
@@ -1526,15 +1526,6 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 						default:
 						}
 						version := tree.Version()
-						// Lets a save land between the two reads, so -race on one CPU catches GetVersioned reading the working tree.
-						runtime.Gosched()
-						value, err := tree.GetVersioned(key, version)
-						if err != nil {
-							return err
-						}
-						if want := strconv.FormatInt(version, 10); string(value) != want {
-							return fmt.Errorf("version %d: got value %q, want %q", version, value, want)
-						}
 						hash := tree.Hash()
 						// Saves only move Version forward, so an unchanged Version means Hash read that version.
 						if tree.Version() == version {
@@ -1545,6 +1536,16 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 							if want := saved.Hash(); !bytes.Equal(hash, want) {
 								return fmt.Errorf("version %d: Hash %X, want %X", version, hash, want)
 							}
+							hashesChecked.Add(1)
+						}
+						// Lets a save land before GetVersioned, so -race on one CPU catches it reading the working tree.
+						runtime.Gosched()
+						value, err := tree.GetVersioned(key, version)
+						if err != nil {
+							return err
+						}
+						if want := strconv.FormatInt(version, 10); string(value) != want {
+							return fmt.Errorf("version %d: got value %q, want %q", version, value, want)
 						}
 						if version != last {
 							versionsSeen.Add(1)
@@ -1564,6 +1565,7 @@ func TestMutableTree_ReadsDuringSaveVersion(t *testing.T) {
 			stopReader()
 			require.NoError(t, <-readerErr)
 			require.GreaterOrEqual(t, versionsSeen.Load(), int64(minVersionsSeen), "reader saw too few versions while SaveVersion ran")
+			require.Positive(t, hashesChecked.Load(), "reader never compared Hash with a saved version")
 		})
 	}
 }
