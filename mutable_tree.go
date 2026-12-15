@@ -589,24 +589,37 @@ func (tree *MutableTree) enableFastStorageAndCommitIfNotEnabled() (bool, error) 
 }
 
 func (tree *MutableTree) enableFastStorageAndCommit() error {
-	var err error
+	_, latestVersion, err := tree.ndb.getLatestVersion()
+	if err != nil {
+		return err
+	}
 
-	itr := NewIterator(nil, nil, true, tree.ImmutableTree)
+	// The fast index serves the latest version only, and LoadVersion of an older version leaves the tree at that older one.
+	// A SaveVersion that crashed can leave a latest version without a root, so the newest version that has one is read.
+	indexSource := tree.ImmutableTree
+	for version := latestVersion; version > tree.version; version-- {
+		immutable, err := tree.GetImmutable(version)
+		if errors.Is(err, ErrVersionDoesNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		indexSource = immutable
+		break
+	}
+
+	itr := NewIterator(nil, nil, true, indexSource)
 	defer itr.Close()
 	var upgradedFastNodes uint64
 	for ; itr.Valid(); itr.Next() {
 		upgradedFastNodes++
-		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), tree.version)); err != nil {
+		if err = tree.ndb.SaveFastNodeNoCache(fastnode.NewNode(itr.Key(), itr.Value(), indexSource.version)); err != nil {
 			return err
 		}
 	}
 
 	if err = itr.Error(); err != nil {
-		return err
-	}
-
-	_, latestVersion, err := tree.ndb.getLatestVersion()
-	if err != nil {
 		return err
 	}
 
