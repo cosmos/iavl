@@ -52,3 +52,29 @@ func TestDeltaDecode_LargeSharedValue(t *testing.T) {
 type noopImporter struct{}
 
 func (*noopImporter) Add(*ExportNode) error { return nil }
+
+type sliceExporter struct {
+	nodes []*ExportNode
+	idx   int
+}
+
+func (s *sliceExporter) Next() (*ExportNode, error) {
+	if s.idx >= len(s.nodes) {
+		return nil, ErrorExportDone
+	}
+	n := s.nodes[s.idx]
+	s.idx++
+	return n, nil
+}
+
+func TestCompressExporterInvalidBranchOrderReturnsError(t *testing.T) {
+	// Branch node emitted without two preceding child nodes on the version stack.
+	exp := NewCompressExporter(&sliceExporter{
+		nodes: []*ExportNode{
+			{Key: []byte("a"), Height: 1, Version: 1},
+		},
+	})
+	_, err := exp.Next()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "invalid node order")
+}

@@ -41,6 +41,9 @@ func (e *CompressExporter) Next() (*ExportNode, error) {
 
 		e.versionStack = append(e.versionStack, n.Version)
 	} else {
+		if len(e.versionStack) < 2 {
+			return nil, fmt.Errorf("invalid node order: branch node requires two children on version stack, found %d", len(e.versionStack))
+		}
 		// branch keys can be derived on the fly when import, safe to skip
 		n.Key = nil
 
