@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+- [#1183](https://github.com/cosmos/iavl/pull/1183) Keep shared roots readable if a batch flushes or a new version commits without changes while pruning moves the root.
+
 ### Improvements
 
 ## v1.3.6, April 6, 2026

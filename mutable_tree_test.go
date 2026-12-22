@@ -1506,6 +1506,91 @@ func TestReferenceRootPruning(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestReferenceRootPruning_UnchangedCommit(t *testing.T) {
+	db := dbm.NewMemDB()
+	tree := NewMutableTree(db, 1, true, NewNopLogger())
+	_, err := tree.Set(tKey1, tVal1)
+	require.NoError(t, err)
+	for range 2 {
+		_, _, err = tree.SaveVersion()
+		require.NoError(t, err)
+	}
+
+	// Async pruning can see the cached root before it can enqueue the move.
+	// Keep the move in a separate batch so the unchanged commit goes first.
+	pruner := newNodeDB(db, 0, DefaultOptions(), NewNopLogger())
+	pruner.nodeCache = tree.ndb.nodeCache
+	require.NoError(t, pruner.deleteVersionsTo(1))
+	hash, version, err := tree.SaveVersion()
+	require.NoError(t, err)
+	require.NoError(t, pruner.Close())
+
+	reopened := NewMutableTree(db, 0, true, NewNopLogger())
+	_, err = reopened.LoadVersion(version)
+	require.NoError(t, err)
+	require.Equal(t, hash, reopened.Hash())
+}
+
+func TestReferenceRootPruning_BatchFlush(t *testing.T) {
+	const keyCount = 10
+	// Versions 3 to 5 share a root, so pruning version 3 moves it from (3, 1) to (3, 0).
+	// Sweeping the threshold flushes the batch at every point of the pruning, also between those two writes.
+	forEachThreshold := func(t *testing.T, check func(t *testing.T, db dbm.DB, tree *MutableTree)) {
+		t.Helper()
+		for threshold := 1; threshold <= 1000; threshold++ {
+			memDB := dbm.NewMemDB()
+			tree := NewMutableTree(memDB, 0, true, NewNopLogger(), FlushThresholdOption(threshold))
+			for version, updates := range []int{keyCount, 3, 3, 0, 0, 3} {
+				for i := range updates {
+					_, err := tree.Set([]byte(fmt.Sprintf("key%d", i)), []byte(fmt.Sprintf("value%d", version)))
+					require.NoError(t, err)
+				}
+				_, _, err := tree.SaveVersion()
+				require.NoError(t, err)
+			}
+			check(t, memDB, tree)
+		}
+	}
+
+	t.Run("leaves no orphans", func(t *testing.T) {
+		forEachThreshold(t, func(t *testing.T, _ dbm.DB, tree *MutableTree) {
+			require.NoError(t, tree.DeleteVersionsTo(5))
+			nodes, err := tree.ndb.nodes()
+			require.NoError(t, err)
+			require.Len(t, nodes, 2*keyCount-1, "flush threshold %d", tree.ndb.opts.FlushThreshold)
+		})
+	})
+
+	t.Run("keeps the root in a crash", func(t *testing.T) {
+		bothRoots := 0
+		forEachThreshold(t, func(t *testing.T, db dbm.DB, tree *MutableTree) {
+			// The batch is not committed, so the DB holds what a crash would leave.
+			require.NoError(t, tree.ndb.deleteVersionsTo(4))
+			oldRootKey := nodeKeyFormat.Key(GetRootKey(3))
+			newRootKey := nodeKeyFormat.Key((&NodeKey{version: 3, nonce: 0}).GetKey())
+			hasOldRoot, err := db.Has(oldRootKey)
+			require.NoError(t, err)
+			hasNewRoot, err := db.Has(newRootKey)
+			require.NoError(t, err)
+			require.True(t, hasOldRoot || hasNewRoot, "flush threshold %d", tree.ndb.opts.FlushThreshold)
+			if hasOldRoot && hasNewRoot {
+				bothRoots++
+			}
+
+			reopened := NewMutableTree(db, 0, true, NewNopLogger())
+			_, err = reopened.LoadVersion(5)
+			require.NoError(t, err, "flush threshold %d", tree.ndb.opts.FlushThreshold)
+			if hasOldRoot && hasNewRoot {
+				require.NoError(t, reopened.DeleteVersionsTo(5), "flush threshold %d", tree.ndb.opts.FlushThreshold)
+				nodes, err := reopened.ndb.nodes()
+				require.NoError(t, err)
+				require.Len(t, nodes, 2*keyCount-1, "flush threshold %d", tree.ndb.opts.FlushThreshold)
+			}
+		})
+		require.Greater(t, bothRoots, 0, "no threshold left both root copies")
+	})
+}
+
 func TestMutableTree_InitialVersionZero(t *testing.T) {
 	db := dbm.NewMemDB()
 
