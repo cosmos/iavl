@@ -1506,6 +1506,31 @@ func TestReferenceRootPruning(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestReferenceRootPruning_UnchangedCommit(t *testing.T) {
+	db := dbm.NewMemDB()
+	tree := NewMutableTree(db, 1, true, NewNopLogger())
+	_, err := tree.Set(tKey1, tVal1)
+	require.NoError(t, err)
+	for range 2 {
+		_, _, err = tree.SaveVersion()
+		require.NoError(t, err)
+	}
+
+	// Async pruning can see the cached root before it can enqueue the move.
+	// Keep the move in a separate batch so the unchanged commit goes first.
+	pruner := newNodeDB(db, 0, DefaultOptions(), NewNopLogger())
+	pruner.nodeCache = tree.ndb.nodeCache
+	require.NoError(t, pruner.deleteVersionsTo(1))
+	hash, version, err := tree.SaveVersion()
+	require.NoError(t, err)
+	require.NoError(t, pruner.Close())
+
+	reopened := NewMutableTree(db, 0, true, NewNopLogger())
+	_, err = reopened.LoadVersion(version)
+	require.NoError(t, err)
+	require.Equal(t, hash, reopened.Hash())
+}
+
 func TestReferenceRootPruning_BatchFlush(t *testing.T) {
 	const keyCount = 10
 	// Versions 3 to 5 share a root, so pruning version 3 moves it from (3, 1) to (3, 0).

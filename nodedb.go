@@ -403,7 +403,8 @@ func (ndb *nodeDB) deleteFromPruning(key []byte) error {
 	return ndb.batch.Delete(key)
 }
 
-// saveNodeFromPruning saves the orphan nodes to the pruning process.
+// saveNodeFromPruning writes the reformatted root without changing the cached
+// key that SaveVersion can still reference before the batch is written.
 func (ndb *nodeDB) saveNodeFromPruning(node *Node) error {
 	if ndb.IsCommitting() {
 		// if the nodeDB is committing, the pruning process will be done after the committing.
@@ -419,7 +420,8 @@ func (ndb *nodeDB) saveNodeFromPruning(node *Node) error {
 	if err := node.writeBytes(&buf); err != nil {
 		return err
 	}
-	return ndb.batch.Set(ndb.nodeKey(node.GetKey()), buf.Bytes())
+	key := &NodeKey{version: node.nodeKey.version, nonce: 0}
+	return ndb.batch.Set(ndb.nodeKey(key.GetKey()), buf.Bytes())
 }
 
 // rootkey cache of two elements, attempting to mimic a direct-mapped cache.
@@ -520,7 +522,6 @@ func (ndb *nodeDB) deleteVersion(version int64, cache *rootkeyCache) error {
 		// the root should be reformatted to (version, 0) before (version, 1) is deleted,
 		// because the batch can be flushed between both writes and the next version
 		// must always find one of them.
-		root.nodeKey.nonce = 0
 		if err := ndb.saveNodeFromPruning(root); err != nil {
 			return err
 		}
