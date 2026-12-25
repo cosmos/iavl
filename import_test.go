@@ -171,6 +171,41 @@ func TestImporter_Add(t *testing.T) {
 	}
 }
 
+func TestImporter_KeyRanges(t *testing.T) {
+	tree := NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger())
+	importer, err := tree.Import(1)
+	require.NoError(t, err)
+	defer importer.Close()
+
+	leaf := func(k string) *ExportNode {
+		return &ExportNode{Key: []byte(k), Value: []byte(k), Version: 1}
+	}
+	inner := func(k string, height int8) *ExportNode {
+		return &ExportNode{Key: []byte(k), Height: height, Version: 1}
+	}
+
+	require.NoError(t, importer.Add(leaf("a")))
+	require.NoError(t, importer.Add(leaf("c")))
+	require.NoError(t, importer.Add(inner("b", 1)))
+	// Compare with the last leaf of the completed subtree.
+	require.Error(t, importer.Add(leaf("b")))
+	require.Error(t, importer.Add(leaf("c")))
+	require.NoError(t, importer.Add(leaf("e")))
+	require.NoError(t, importer.Add(leaf("g")))
+	require.NoError(t, importer.Add(inner("g", 1)))
+
+	// Both interval endpoints refer to leaves, even for inner children.
+	require.Error(t, importer.Add(inner("c", 2)))
+	require.Error(t, importer.Add(inner("f", 2)))
+	require.NoError(t, importer.Add(inner("e", 2)))
+	require.NoError(t, importer.Commit())
+	for _, key := range []string{"a", "c", "e", "g"} {
+		value, err := tree.Get([]byte(key))
+		require.NoError(t, err)
+		require.Equal(t, []byte(key), value)
+	}
+}
+
 func TestImporter_Add_Closed(t *testing.T) {
 	tree := NewMutableTree(dbm.NewMemDB(), 0, false, NewNopLogger())
 	importer, err := tree.Import(1)

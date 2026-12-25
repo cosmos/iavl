@@ -4,6 +4,8 @@
 
 ### Bug Fixes
 
+- Validate leaf order and subtree key ranges in `Importer`.
+
 ### Improvements
 
 ## v1.3.6, April 6, 2026
