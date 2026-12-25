@@ -14,6 +14,12 @@ const maxBatchSize = 10000
 // ErrNoImport is returned when calling methods on a closed importer
 var ErrNoImport = errors.New("no import in progress")
 
+// An importSubtree keeps the leaf bounds after its descendants have been flushed.
+type importSubtree struct {
+	root        *Node
+	first, last []byte
+}
+
 // Importer imports data into an empty MutableTree. It is created by MutableTree.Import(). Users
 // must call Close() when done.
 //
@@ -26,7 +32,7 @@ type Importer struct {
 	version   int64
 	batch     store.Batch
 	batchSize uint32
-	stack     []*Node
+	stack     []importSubtree
 	nonces    map[int64]uint32
 
 	// inflightCommit tracks a batch commit, if any.
@@ -52,7 +58,7 @@ func newImporter(tree *MutableTree, version int64) (*Importer, error) {
 		tree:    tree,
 		version: version,
 		batch:   tree.ndb.db.NewBatch(),
-		stack:   make([]*Node, 0, 8),
+		stack:   make([]importSubtree, 0, 8),
 		nonces:  make(map[int64]uint32),
 	}, nil
 }
@@ -149,11 +155,27 @@ func (i *Importer) Add(exportNode *ExportNode) error {
 	// We don't modify the stack until we've verified the built node, to avoid leaving the
 	// importer in an inconsistent state when we return an error.
 	stackSize := len(i.stack)
+	subtree := importSubtree{root: node, first: node.key, last: node.key}
 	if node.subtreeHeight == 0 {
+		if stackSize > 0 && bytes.Compare(i.stack[stackSize-1].last, node.key) >= 0 {
+			return errors.New("imported leaf keys must be strictly increasing")
+		}
 		node.size = 1
-	} else if stackSize >= 2 && i.stack[stackSize-1].subtreeHeight < node.subtreeHeight && i.stack[stackSize-2].subtreeHeight < node.subtreeHeight {
-		leftNode := i.stack[stackSize-2]
-		rightNode := i.stack[stackSize-1]
+	} else {
+		if stackSize < 2 {
+			return errors.New("inner node requires two children")
+		}
+		left, right := i.stack[stackSize-2], i.stack[stackSize-1]
+		leftNode, rightNode := left.root, right.root
+		if leftNode.subtreeHeight >= node.subtreeHeight || rightNode.subtreeHeight >= node.subtreeHeight {
+			return errors.New("inner node height must exceed both child heights")
+		}
+		// Lookup routes keys strictly below the separator to the left.
+		// A separator may lie in the gap between the two leaf ranges.
+		if bytes.Compare(left.last, node.key) >= 0 || bytes.Compare(node.key, right.first) > 0 {
+			return errors.New("inner node key does not separate its children")
+		}
+		subtree.first, subtree.last = left.first, right.last
 
 		node.leftNode = leftNode
 		node.rightNode = rightNode
@@ -168,6 +190,7 @@ func (i *Importer) Add(exportNode *ExportNode) error {
 		if err := i.writeNode(rightNode); err != nil {
 			return err
 		}
+		clear(i.stack[stackSize-2:])
 		i.stack = i.stack[:stackSize-2]
 
 		// remove the recursive references to avoid memory leak
@@ -183,7 +206,7 @@ func (i *Importer) Add(exportNode *ExportNode) error {
 		nonce: i.nonces[exportNode.Version] + 1,
 	}
 
-	i.stack = append(i.stack, node)
+	i.stack = append(i.stack, subtree)
 
 	return nil
 }
@@ -202,12 +225,13 @@ func (i *Importer) Commit() error {
 			return err
 		}
 	case 1:
-		i.stack[0].nodeKey.nonce = 1
-		if err := i.writeNode(i.stack[0]); err != nil {
+		root := i.stack[0].root
+		root.nodeKey.nonce = 1
+		if err := i.writeNode(root); err != nil {
 			return err
 		}
-		if i.stack[0].nodeKey.version < i.version { // it means there is no update in the given version
-			if err := i.batch.Set(i.tree.ndb.nodeKey(GetRootKey(i.version)), i.tree.ndb.nodeKey(i.stack[0].nodeKey.GetKey())); err != nil {
+		if root.nodeKey.version < i.version { // it means there is no update in the given version
+			if err := i.batch.Set(i.tree.ndb.nodeKey(GetRootKey(i.version)), i.tree.ndb.nodeKey(root.nodeKey.GetKey())); err != nil {
 				return err
 			}
 		}
