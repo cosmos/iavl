@@ -4,6 +4,7 @@
 
 ### Bug Fixes
 
+- [#1185](https://github.com/cosmos/iavl/pull/1185) Make `UnsetCommitting` idempotent, so unsetting before `SetCommitting` or unsetting twice does not block.
 ### Improvements
 
 ## v1.3.6, April 6, 2026

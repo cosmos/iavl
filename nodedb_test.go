@@ -450,6 +450,69 @@ func TestCloseNodeDB(t *testing.T) {
 	require.NoError(t, ndb.Close()) // must not block or fail on second call
 }
 
+func TestUnsetCommittingIdempotent(t *testing.T) {
+	// A case is a sequence of calls on a fresh nodeDB: "set" is SetCommitting,
+	// "unset" is UnsetCommitting. Reported in https://github.com/cosmos/iavl/issues/953:
+	// the old code pushed into a channel with room for one signal, so any extra
+	// unset found the seat taken and waited for a commit that was never going to end.
+	tests := map[string][]string{
+		"unset without a commit":       {"unset"},
+		"unset twice without a commit": {"unset", "unset"},
+		"unset after a commit":         {"set", "unset"},
+		"extra unset after a commit":   {"set", "unset", "unset"},
+		"two commits, one unset":       {"set", "set", "unset"},
+		"unset between two commits":    {"set", "unset", "set", "unset"},
+	}
+
+	for name, calls := range tests {
+		t.Run(name, func(t *testing.T) {
+			db := dbm.NewMemDB()
+			defer db.Close()
+			ndb := newNodeDB(db, 0, DefaultOptions(), NewNopLogger())
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for _, call := range calls {
+					switch call {
+					case "set":
+						ndb.SetCommitting()
+					case "unset":
+						ndb.UnsetCommitting()
+					default:
+						t.Errorf("unknown call %q", call)
+					}
+				}
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%v did not finish: UnsetCommitting blocked instead of returning", calls)
+			}
+
+			require.False(t, ndb.IsCommitting(), "%v ends unset, so the tree must not look committing", calls)
+		})
+	}
+}
+
+func TestUnsetCommittingSignalsPruning(t *testing.T) {
+	// The pruning goroutine parks on chCommitting while a commit is in progress.
+	// Idempotent unset is only correct if the first signal still gets through.
+	db := dbm.NewMemDB()
+	defer db.Close()
+	ndb := newNodeDB(db, 0, DefaultOptions(), NewNopLogger())
+
+	ndb.SetCommitting()
+	ndb.UnsetCommitting()
+
+	select {
+	case <-ndb.chCommitting:
+	default:
+		t.Fatal("commit-finished signal was dropped; pruning would wait forever")
+	}
+}
+
 func TestGetFirstNonLegacyVersion(t *testing.T) {
 	db := dbm.NewMemDB()
 	ndb := newNodeDB(db, 0, DefaultOptions(), NewNopLogger())
