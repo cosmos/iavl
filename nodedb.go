@@ -286,11 +286,17 @@ func (ndb *nodeDB) SetCommitting() {
 
 // UnsetCommitting sets the committing flag to false.
 // This is used to let the pruning process know that the nodeDB is done committing.
+// It is safe to call without a matching SetCommitting, or twice in a row: the
+// signal to the pruning process is skipped when the buffered channel already
+// holds one, so a stray call returns instead of waiting for a commit that never comes.
 func (ndb *nodeDB) UnsetCommitting() {
 	ndb.mtx.Lock()
 	ndb.isCommitting = false
 	ndb.mtx.Unlock()
-	ndb.chCommitting <- struct{}{}
+	select {
+	case ndb.chCommitting <- struct{}{}:
+	default:
+	}
 }
 
 // IsCommitting returns true if the nodeDB is committing, false otherwise.
